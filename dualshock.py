@@ -4,6 +4,7 @@ import ctypes as ct
 from ctypes import wintypes as win
 from dataclasses import dataclass
 from struct import unpack_from
+from time import monotonic
 from zlib import crc32
 
 
@@ -329,9 +330,16 @@ class HIDWindows:
         fin = reporte_led(salida, rgb, compatible, (0, 0))
         handle = self._conectar(mando, 0x40000000)
         try:
-            self._enviar(mando, handle, inicio, canal_control)
+            if detener.is_set():
+                return
             try:
-                detener.wait(duracion)
+                self._enviar(mando, handle, inicio, canal_control)
+                limite = monotonic() + duracion
+                # Algunos mandos apagan los motores si no reciben nuevos informes.
+                while not detener.wait(min(0.1, max(0, limite - monotonic()))):
+                    if monotonic() >= limite:
+                        break
+                    self._enviar(mando, handle, inicio, canal_control)
             finally:
                 self._enviar(mando, handle, fin, canal_control)
         finally:
