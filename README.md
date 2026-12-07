@@ -10,7 +10,7 @@ Aplicación de Windows para ajustar la iluminación y probar mandos DualShock 4 
 
 ## Funciones
 
-- **Iluminación:** color RGB, brillo, presets y apagado de la luz.
+- **Iluminación:** color RGB, brillo, presets y apagado. Al aplicar un ajuste, la app lo guarda por mando y vuelve a enviarlo al abrirse o cuando detecta una reconexión. El mando puede mostrar su luz de fábrica hasta que DualShock Lab lo detecte.
 - **Vibración:** prueba de uno o ambos motores, con intensidad ajustable y duración de 1 a 30 segundos. **Detener** interrumpe la prueba.
 - **Entradas:** botones, cruceta, joysticks, gatillos y panel táctil.
 - **Movimiento:** giroscopio, acelerómetro y horizonte artificial con tara.

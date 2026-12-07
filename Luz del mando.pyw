@@ -1,6 +1,7 @@
 import json
 import math
 import os
+import re
 import tkinter as tk
 from collections import deque
 from contextlib import suppress
@@ -58,6 +59,9 @@ class VentanaLuz:
         self.detener_vibracion = None
         self.siguiente_lectura = None
         self.siguiente_operacion = None
+        self.siguiente_busqueda = None
+        self.buscando = False
+        self.conexion_perdida = None
         self.cerrando = False
         self.ocupado = False
         self.error_hid = False
@@ -66,10 +70,19 @@ class VentanaLuz:
         base = Path(os.environ.get("LOCALAPPDATA") or Path.home())
         self.archivo_alias = base / "Luz del mando PS4" / "mandos.json"
         self.archivo_config = self.archivo_alias.with_name("config.json")
+        self.archivo_luces = self.archivo_alias.with_name("luces.json")
         preferido = leer_configuracion(self.archivo_config).get("tema")
         self.tema_actual = "light" if preferido == "light" else "dark"
         self.paleta = THEMES[self.tema_actual]
         self.alias = self.leer_alias()
+        self.luces = {
+            ruta: perfil for ruta, perfil in leer_configuracion(self.archivo_luces).items()
+            if isinstance(perfil, dict)
+            and isinstance(perfil.get("color"), str)
+            and re.fullmatch(r"#[0-9a-fA-F]{6}", perfil["color"])
+            and type(perfil.get("brillo")) is int and 0 <= perfil["brillo"] <= 100
+            and type(perfil.get("modo")) is int and 0 <= perfil["modo"] < len(self.MODOS_BLUETOOTH)
+        }
         self.color = "#ffaa00"
         self.brillo = tk.DoubleVar(ventana, value=12)
         self.porcentaje = tk.StringVar(ventana)
@@ -92,6 +105,7 @@ class VentanaLuz:
         self.crear_pie()
         self.mostrar_vista("Iluminación")
         self.aplicar_tema(self.tema_actual)
+        self.habilitar_controles(ocupado=False)
         self.actualizar()
 
     def aplicar_tema(self, nombre_tema):
@@ -525,37 +539,130 @@ class VentanaLuz:
     def cambiar_mando(self, _evento=None):
         self.offset = (0.0, 0.0)
         self.error_hid = False
+        self.cargar_luz_seleccionada()
         self.habilitar_controles(self.ocupado)
         self.activar_monitoreo()
 
-    def actualizar(self):
+    def cargar_luz_seleccionada(self):
+        indice = self.selector.current()
+        if indice < 0:
+            return
+        perfil = self.luces.get(self.mandos[indice].ruta.casefold())
+        if perfil is not None:
+            self.color = perfil["color"]
+            self.brillo.set(perfil["brillo"])
+            self.modo.current(perfil["modo"])
+            self.actualizar_muestra()
+
+    def programar_busqueda(self):
+        self.siguiente_busqueda = self.ventana.after(1500, lambda: self.actualizar(automatica=True))
+
+    def actualizar(self, automatica=False):
+        if self.cerrando or self.buscando:
+            return
+        if self.siguiente_busqueda is not None:
+            self.ventana.after_cancel(self.siguiente_busqueda)
+            self.siguiente_busqueda = None
+        if self.ocupado or self.ventana.grab_current() is not None:
+            self.programar_busqueda()
+            return
+        if not automatica:
+            self.estado.set("Buscando mandos…")
+        self.buscando = True
+        respuesta = SimpleQueue()
+
+        def buscar():
+            try:
+                respuesta.put((self.hid.buscar_mandos(), None))
+            except OSError as error:
+                respuesta.put((None, error))
+
+        def revisar():
+            try:
+                mandos, error = respuesta.get_nowait()
+            except Empty:
+                self.siguiente_busqueda = self.ventana.after(40, revisar)
+                return
+            self.buscando = False
+            self.programar_busqueda()
+            if self.ocupado or self.ventana.grab_current() is not None:
+                return
+            if error is None:
+                self.completar_busqueda(mandos, automatica)
+            elif not automatica:
+                self.estado.set(str(error))
+
+        Thread(target=buscar, daemon=True).start()
+        self.siguiente_busqueda = self.ventana.after(40, revisar)
+
+    def completar_busqueda(self, mandos, automatica):
+        if automatica and mandos == self.mandos and self.conexion_perdida is None:
+            return
         indice = self.selector.current()
         anterior = self.mandos[indice].ruta if indice >= 0 else None
+        perdida, self.conexion_perdida = self.conexion_perdida, None
+        conectados = {mando.ruta for mando in self.mandos}
+        nuevos = [mando for mando in mandos if mando.ruta not in conectados or mando.ruta == perdida]
+        actuales = {mando.ruta for mando in mandos}
+        self.rgb_enviado = {ruta: rgb for ruta, rgb in self.rgb_enviado.items() if ruta in actuales and ruta != perdida}
 
-        def completar_busqueda(mandos):
+        if mandos != self.mandos:
             self.mandos = mandos
             self.mostrar_mandos()
-            if not mandos:
-                self.selector.set("")
-                self.estado.set(
-                    "No se encontró un mando compatible. Conéctalo por Bluetooth "
-                    "o por USB con un cable de datos y pulsa Actualizar."
-                )
-            else:
+            if mandos:
                 indice = next((i for i, mando in enumerate(mandos) if mando.ruta == anterior), 0)
                 self.selector.current(indice)
-                if mandos[indice].ruta != anterior:
-                    self.offset = (0.0, 0.0)
+            else:
+                self.selector.set("")
+        if mandos:
+            seleccion = mandos[self.selector.current()].ruta
+            if seleccion != anterior:
+                self.cambiar_mando()
+            elif seleccion == perdida or (not automatica and self.error_lectura):
+                self.activar_monitoreo()
+            if not automatica or seleccion != anterior:
                 self.estado.set("Mando listo. Ajusta la luz o elige una prueba.")
+        else:
             self.activar_monitoreo()
+            self.estado.set("En espera de un mando por Bluetooth o USB.")
+        self.habilitar_controles(ocupado=False)
+        self.restaurar_luces(nuevos)
 
-        self.ejecutar(self.hid.buscar_mandos, completar_busqueda, "Buscando mandos…")
+    def restaurar_luces(self, mandos):
+        envios = []
+        for mando in mandos:
+            perfil = self.luces.get(mando.ruta.casefold())
+            if perfil is not None:
+                rgb = rgb_con_brillo(bytes.fromhex(perfil["color"][1:]), perfil["brillo"])
+                envios.append((mando, rgb, self.opciones_salida(mando, perfil["modo"])))
+        if not envios:
+            return
 
-    def opciones_salida(self, mando):
-        modo = self.modo.get()
+        def restaurar():
+            enviados = {}
+            for mando, rgb, opciones in envios:
+                try:
+                    self.hid.cambiar_led(mando, rgb, **opciones)
+                except OSError:
+                    continue
+                enviados[mando.ruta] = rgb
+            return enviados
+
+        def completar(enviados):
+            self.rgb_enviado.update(enviados)
+            if len(enviados) == len(envios):
+                self.estado.set("Se envió al mando la iluminación guardada.")
+            else:
+                self.estado.set("No se pudo restaurar toda la iluminación guardada. Prueba Aplicar al mando.")
+
+        self.ejecutar(restaurar, completar, "Restaurando la iluminación guardada…")
+
+    def opciones_salida(self, mando, modo=None):
+        if modo is None:
+            modo = self.modo.current()
         return {
-            "compatible": mando.es_bluetooth and modo != self.MODOS_BLUETOOTH[2],
-            "canal_control": mando.es_bluetooth and modo == self.MODOS_BLUETOOTH[1],
+            "compatible": mando.es_bluetooth and modo != 2,
+            "canal_control": mando.es_bluetooth and modo == 1,
         }
 
     def enviar(self):
@@ -563,15 +670,25 @@ class VentanaLuz:
         if indice < 0:
             return
         mando = self.mandos[indice]
+        perfil = {"color": self.color, "brillo": round(self.brillo.get()), "modo": self.modo.current()}
         rgb = self.rgb_actual()
-        opciones = self.opciones_salida(mando)
+        opciones = self.opciones_salida(mando, perfil["modo"])
         cambio = "de apagado" if not any(rgb) else "de color y brillo"
         resultado = f"Windows envió el comando {cambio}. Comprueba la luz del mando."
         if mando.es_bluetooth:
             resultado += " Si no cambia, prueba otro modo Bluetooth o conecta por USB."
         def completar(_):
             self.rgb_enviado[mando.ruta] = rgb
-            self.estado.set(resultado)
+            ruta = mando.ruta.casefold()
+            self.luces[ruta] = perfil
+            datos = leer_configuracion(self.archivo_luces)
+            datos[ruta] = perfil
+            try:
+                guardar_configuracion(self.archivo_luces, datos)
+            except OSError:
+                self.estado.set("Se envió el ajuste, pero no se pudo guardar en la PC.")
+            else:
+                self.estado.set(f"{resultado} Ajuste guardado.")
 
         self.ejecutar(
             lambda: self.hid.cambiar_led(mando, rgb, **opciones),
@@ -611,6 +728,9 @@ class VentanaLuz:
     def cerrar(self):
         self.cerrando = True
         self.detener_monitoreo()
+        if self.siguiente_busqueda is not None:
+            self.ventana.after_cancel(self.siguiente_busqueda)
+            self.siguiente_busqueda = None
         if self.detener_vibracion is not None:
             self.parar_vibracion()
         else:
@@ -652,6 +772,8 @@ class VentanaLuz:
             if lecturas:
                 lectura = lecturas.pop()
                 if isinstance(lectura, OSError):
+                    if self.ultima_lectura is not None:
+                        self.conexion_perdida = mando.ruta
                     self.ultima_lectura = None
                     self.error_lectura = f"No se pudo leer el mando: {lectura}"
                     self.bateria.actualizar(None, False)
