@@ -1,7 +1,9 @@
 """Componentes visuales del panel de diagnóstico."""
 
 import math
+import re
 import tkinter as tk
+from colorsys import hsv_to_rgb, rgb_to_hsv
 from tkinter import ttk
 
 THEMES = {
@@ -138,10 +140,10 @@ class CustomDropdown(tk.Frame):
             self.valores = tuple(opciones.pop("values"))
             self.set(actual)
         if "state" in opciones:
-            self.deshabilitado = opciones.pop("state") == "disabled"
-            if self.deshabilitado:
-                self.cerrar()
-            self.aplicar_tema(self.paleta)
+            deshabilitado = opciones.pop("state") == "disabled"
+            if self.deshabilitado != deshabilitado:
+                self.deshabilitado = deshabilitado
+                self.aplicar_tema(self.paleta)
         return super().configure(cnf, **opciones)
 
     def current(self, indice=None):
@@ -335,6 +337,167 @@ class AliasDialog(tk.Toplevel):
     def guardar(self):
         self.resultado = self.entrada.get()
         self.destroy()
+
+
+class ColorDialog(tk.Toplevel):
+    ANCHO, ALTO = 240, 152
+
+    def __init__(self, padre, color, paleta, cambio):
+        super().__init__(padre, bg=paleta["bg_card"], padx=18, pady=16)
+        self.withdraw()
+        self.title("Color de la barra LED")
+        self.transient(padre)
+        self.resizable(False, False)
+        self.resultado = None
+        self.cambio = cambio
+        self.color = color
+        self.hue, self.saturacion, self.valor = rgb_to_hsv(*(v / 255 for v in bytes.fromhex(color[1:])))
+        self.hue_dibujado = None
+        self.editando = False
+        self.valido = True
+
+        ttk.Label(self, text="Color de la barra LED", style="Marca.TLabel").grid(
+            row=0, column=0, columnspan=2, sticky="w",
+        )
+        ttk.Label(self, text="Elige en la paleta o escribe un color en RGB o HEX.",
+                  style="Suave.TLabel").grid(row=1, column=0, columnspan=2, sticky="w", pady=(4, 12))
+        self.plano = tk.Canvas(self, width=self.ANCHO, height=self.ALTO, bg=paleta["canvas_bg"],
+                               highlightthickness=0, cursor="crosshair")
+        self.plano.grid(row=2, column=0, sticky="nw", padx=(0, 15))
+        self.imagen_plano = self.plano.create_image(0, 0, anchor="nw")
+        self.cursor_plano = self.plano.create_oval(0, 0, 0, 0, outline="#FFFFFF", width=2)
+        self.banda = tk.Canvas(self, width=self.ANCHO, height=18, highlightthickness=0, cursor="crosshair")
+        self.banda.grid(row=3, column=0, sticky="w", pady=(8, 0))
+        for x in range(0, self.ANCHO, 3):
+            tinta = self.hexadecimal(hsv_to_rgb(x / self.ANCHO, 1, 1))
+            self.banda.create_rectangle(x, 0, x + 3, 18, fill=tinta, outline="")
+        self.cursor_banda = self.banda.create_rectangle(0, 1, 0, 17, outline="#FFFFFF", width=2)
+        for evento in ("<Button-1>", "<B1-Motion>"):
+            self.plano.bind(evento, self.elegir_saturacion)
+            self.banda.bind(evento, self.elegir_tono)
+
+        datos = tk.Frame(self, bg=paleta["bg_card"])
+        datos.grid(row=2, column=1, rowspan=2, sticky="nsew")
+        self.muestra = tk.Label(datos, width=17, height=2, font=MONO)
+        self.muestra.grid(row=0, column=0, columnspan=3, sticky="ew", pady=(0, 8))
+        self.entradas_rgb = [tk.StringVar(self) for _ in range(3)]
+        for i, (nombre, valor) in enumerate(zip("RGB", self.entradas_rgb)):
+            ttk.Label(datos, text=nombre, style="Suave.TLabel").grid(row=1, column=i, sticky="w")
+            entrada = self.crear_entrada(datos, valor, 4, paleta)
+            entrada.grid(row=2, column=i, sticky="ew", padx=(0, 5))
+            valor.trace_add("write", self.editar_rgb)
+        self.entrada_hex = tk.StringVar(self)
+        ttk.Label(datos, text="HEX", style="Suave.TLabel").grid(row=3, column=0, sticky="w", pady=(8, 0))
+        hex_widget = self.crear_entrada(datos, self.entrada_hex, 11, paleta)
+        hex_widget.grid(row=4, column=0, columnspan=3, sticky="ew", padx=(0, 5))
+        self.entrada_hex.trace_add("write", self.editar_hex)
+        self.aviso = ttk.Label(datos, style="Suave.TLabel", wraplength=155)
+        self.aviso.grid(row=5, column=0, columnspan=3, sticky="w", pady=(6, 0))
+
+        botones = tk.Frame(self, bg=paleta["bg_card"])
+        botones.grid(row=4, column=0, columnspan=2, sticky="e", pady=(14, 0))
+        ttk.Button(botones, text="Cancelar", command=self.destroy).pack(side="left", padx=(0, 8))
+        ttk.Button(botones, text="Aceptar color", style="Acento.TButton", command=self.aceptar).pack(side="left")
+        self.bind("<Escape>", lambda _: self.destroy())
+        self.bind("<Return>", lambda _: self.aceptar())
+        self.actualizar(color)
+        self.update_idletasks()
+        x = padre.winfo_rootx() + (padre.winfo_width() - self.winfo_reqwidth()) // 2
+        y = padre.winfo_rooty() + (padre.winfo_height() - self.winfo_reqheight()) // 2
+        self.geometry(f"{max(0, x):+d}{max(0, y):+d}")
+        self.deiconify()
+        self.wait_visibility()
+        self.grab_set()
+        hex_widget.focus_set()
+        hex_widget.selection_range(0, "end")
+
+    @staticmethod
+    def crear_entrada(padre, variable, ancho, paleta):
+        return tk.Entry(padre, textvariable=variable, width=ancho, bg=paleta["bg_input"],
+                        fg=paleta["text_primary"], insertbackground=paleta["text_primary"], font=MONO,
+                        relief="flat", highlightthickness=1, highlightbackground=paleta["border"],
+                        highlightcolor=paleta["contour"])
+
+    @staticmethod
+    def hexadecimal(rgb):
+        return "#%02x%02x%02x" % tuple(round(v * 255) for v in rgb)
+
+    def elegir_saturacion(self, evento):
+        self.saturacion = min(1, max(0, evento.x / (self.ANCHO - 1)))
+        self.valor = 1 - min(1, max(0, evento.y / (self.ALTO - 1)))
+        self.actualizar(self.hexadecimal(hsv_to_rgb(self.hue, self.saturacion, self.valor)))
+
+    def elegir_tono(self, evento):
+        self.hue = min(self.ANCHO - 1, max(0, evento.x)) / self.ANCHO
+        self.actualizar(self.hexadecimal(hsv_to_rgb(self.hue, self.saturacion, self.valor)))
+
+    def editar_rgb(self, *_):
+        if self.editando:
+            return
+        valores = [campo.get().strip() for campo in self.entradas_rgb]
+        self.valido = all(re.fullmatch(r"[0-9]{1,3}", dato) and int(dato) <= 255 for dato in valores)
+        if self.valido:
+            self.desde_texto("#%02x%02x%02x" % tuple(map(int, valores)), "rgb")
+        else:
+            self.aviso.configure(text="RGB: escribe valores de 0 a 255.")
+
+    def editar_hex(self, *_):
+        if self.editando:
+            return
+        texto = self.entrada_hex.get().strip()
+        self.valido = bool(re.fullmatch(r"#?[0-9a-fA-F]{6}", texto))
+        if self.valido:
+            self.desde_texto("#" + texto.lstrip("#").lower(), "hex")
+        else:
+            self.aviso.configure(text="HEX: escribe seis dígitos, por ejemplo FF0000.")
+
+    def desde_texto(self, color, origen):
+        hue, self.saturacion, self.valor = rgb_to_hsv(*(v / 255 for v in bytes.fromhex(color[1:])))
+        if self.saturacion:
+            self.hue = hue
+        self.actualizar(color, origen)
+
+    def actualizar(self, color, origen=None):
+        anterior, self.color = self.color, color
+        self.valido = True
+        self.aviso.configure(text="")
+        self.editando = True
+        if origen != "hex":
+            self.entrada_hex.set(color.upper())
+        if origen != "rgb":
+            for campo, valor in zip(self.entradas_rgb, bytes.fromhex(color[1:])):
+                campo.set(str(valor))
+        self.editando = False
+        self.muestra.configure(bg=color, fg=texto_sobre(color), text=color.upper())
+        if self.hue != self.hue_dibujado:
+            self.dibujar_plano()
+        x = self.saturacion * (self.ANCHO - 1)
+        y = (1 - self.valor) * (self.ALTO - 1)
+        self.plano.coords(self.cursor_plano, x - 5, y - 5, x + 5, y + 5)
+        self.plano.itemconfigure(self.cursor_plano, outline=texto_sobre(color))
+        tono = min(self.ANCHO - 3, max(3, self.hue * self.ANCHO))
+        self.banda.coords(self.cursor_banda, tono - 3, 1, tono + 3, 17)
+        if color != anterior:
+            self.cambio(color)
+
+    def dibujar_plano(self):
+        ancho, alto = self.ANCHO // 2, self.ALTO // 2
+        columnas = [hsv_to_rgb(self.hue, x / (ancho - 1), 1) for x in range(ancho)]
+        filas = []
+        for y in range(alto):
+            valor = 1 - y / (alto - 1)
+            filas.append("{" + " ".join(self.hexadecimal(canal * valor for canal in rgb)
+                                        for rgb in columnas) + "}")
+        base = tk.PhotoImage(master=self, width=ancho, height=alto)
+        base.put(" ".join(filas))
+        self.gradiente = base.zoom(2)
+        self.plano.itemconfigure(self.imagen_plano, image=self.gradiente)
+        self.hue_dibujado = self.hue
+
+    def aceptar(self):
+        if self.valido:
+            self.resultado = self.color
+            self.destroy()
 
 
 class Bateria(MarcoTema):

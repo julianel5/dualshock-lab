@@ -10,11 +10,11 @@ from pathlib import Path
 from queue import Empty, SimpleQueue
 from tempfile import NamedTemporaryFile
 from threading import Event, Thread
-from tkinter import colorchooser, messagebox, ttk
+from tkinter import messagebox, ttk
 
 from dualshock import BOTONES, CRUCETA, HIDWindows, rgb_con_brillo
 from ui_widgets import (
-    AMBAR, THEMES, AliasDialog, BarraValor, Bateria, CustomDropdown, Horizonte,
+    AMBAR, THEMES, AliasDialog, BarraValor, Bateria, ColorDialog, CustomDropdown, Horizonte,
     Insignias, Lienzo, MandoPreview, MarcoTema, PresetColor, Radar, SliderAcento,
     Touchpad, mezclar, tarjeta, tema, texto_sobre,
 )
@@ -46,7 +46,7 @@ class VentanaLuz:
     MODOS_BLUETOOTH = ("Compatible para genéricos", "Compatible por canal de control", "Estándar DS4")
     PRESETS = (
         ("Ámbar tenue", "#ffaa00", 12), ("Azul PlayStation", "#0066ff", 60),
-        ("Verde Esmeralda", "#10b981", 50), ("Rojo Carmesí", "#ef4444", 60),
+        ("Verde Esmeralda", "#10b981", 50), ("Rojo puro", "#ff0000", 60),
         ("Blanco Puro", "#ffffff", 40),
     )
 
@@ -60,6 +60,10 @@ class VentanaLuz:
         self.siguiente_lectura = None
         self.siguiente_operacion = None
         self.siguiente_busqueda = None
+        self.siguiente_envio_luz = None
+        self.siguiente_guardado = None
+        self.luces_pendientes = {}
+        self.guardados_pendientes = {}
         self.buscando = False
         self.conexion_perdida = None
         self.cerrando = False
@@ -253,7 +257,7 @@ class VentanaLuz:
         ttk.Label(controles, text="Color de la barra LED", style="Marca.TLabel").grid(row=0, column=0, sticky="w")
         fila = MarcoTema(controles)
         fila.grid(row=1, column=0, sticky="w", pady=(6, 0))
-        self.preset_info = ttk.Label(controles, text="Presets rápidos · elige y aplica", style="Suave.TLabel")
+        self.preset_info = ttk.Label(controles, text="Presets rápidos · cambios en directo", style="Suave.TLabel")
         self.preset_info.grid(row=2, column=0, sticky="w")
         self.presets = []
         for nombre, color, brillo in self.PRESETS:
@@ -263,23 +267,26 @@ class VentanaLuz:
                 preset.bind(evento, lambda _, n=nombre, b=brillo: self.preset_info.configure(
                     text=f"{n} · {b} %"), add="+")
             self.presets.append(preset)
-        ttk.Button(controles, text="Elegir color personalizado…", command=self.elegir_color).grid(
+        self.elegir = ttk.Button(controles, text="Elegir color · RGB / HEX…", command=self.elegir_color,
+                                 style="Acento.TButton")
+        self.elegir.grid(
             row=3, column=0, sticky="ew", pady=(10, 12),
         )
         self.slider_brillo = self.crear_intensidad(
-            controles, 4, "Brillo", self.brillo, 0, self.porcentaje, self.actualizar_muestra,
+            controles, 4, "Brillo", self.brillo, 0, self.porcentaje, self.actualizar_brillo,
         )
         ttk.Label(controles, text="Modo Bluetooth", style="Suave.TLabel").grid(
             row=5, column=0, sticky="w", pady=(12, 3),
         )
-        self.modo = CustomDropdown(controles, values=self.MODOS_BLUETOOTH, command=self.actualizar_conexion,
+        self.modo = CustomDropdown(controles, values=self.MODOS_BLUETOOTH, command=self.cambiar_modo,
                                    acento=lambda: self.color)
         self.modo.current(0)
         self.modo.grid(row=6, column=0, sticky="ew")
-        self.aplicar = ttk.Button(controles, text="Aplicar al mando", command=self.enviar, style="Acento.TButton")
-        self.aplicar.grid(row=7, column=0, sticky="ew", pady=(14, 5))
         self.apagar = ttk.Button(controles, text="Apagar luz", command=self.apagar_luz)
-        self.apagar.grid(row=8, column=0, sticky="ew")
+        self.apagar.grid(row=7, column=0, sticky="ew", pady=(14, 5))
+        ttk.Label(controles, text="Se aplica automáticamente al mando.", style="Suave.TLabel").grid(
+            row=8, column=0, sticky="w",
+        )
 
     def crear_intensidad(self, padre, fila, nombre, variable, minimo, lectura, accion, maximo=100):
         panel = MarcoTema(padre)
@@ -482,15 +489,39 @@ class VentanaLuz:
         return rgb_con_brillo(rgb, round(self.brillo.get()))
 
     def elegir_color(self):
-        _, color = colorchooser.askcolor(color=self.color, title="Color de la luz", parent=self.ventana)
-        if color:
+        original = self.color
+        indice = self.selector.current()
+        pendiente = self.luces_pendientes.get(self.mandos[indice].ruta) if indice >= 0 else None
+
+        def mostrar(color):
             self.color = color
             self.actualizar_muestra()
+            self.enviar(guardar=False)
+
+        dialogo = ColorDialog(self.ventana, original, self.paleta, mostrar)
+        self.ventana.wait_window(dialogo)
+        if self.cerrando:
+            return
+        if dialogo.resultado is not None:
+            self.enviar()
+        elif self.color != original or (pendiente and pendiente[2]):
+            self.color = original
+            self.actualizar_muestra()
+            self.enviar(guardar=bool(pendiente and pendiente[2]))
+
+    def actualizar_brillo(self):
+        self.actualizar_muestra()
+        self.enviar()
+
+    def cambiar_modo(self):
+        self.actualizar_conexion()
+        self.enviar()
 
     def usar_preset(self, color, brillo):
         self.color = color
         self.brillo.set(brillo)
         self.actualizar_muestra()
+        self.enviar()
 
     def apagar_luz(self):
         self.brillo.set(0)
@@ -563,7 +594,7 @@ class VentanaLuz:
         if self.siguiente_busqueda is not None:
             self.ventana.after_cancel(self.siguiente_busqueda)
             self.siguiente_busqueda = None
-        if self.ocupado or self.ventana.grab_current() is not None:
+        if self.siguiente_operacion is not None or self.ventana.grab_current() is not None:
             self.programar_busqueda()
             return
         if not automatica:
@@ -585,7 +616,7 @@ class VentanaLuz:
                 return
             self.buscando = False
             self.programar_busqueda()
-            if self.ocupado or self.ventana.grab_current() is not None:
+            if self.siguiente_operacion is not None or self.ventana.grab_current() is not None:
                 return
             if error is None:
                 self.completar_busqueda(mandos, automatica)
@@ -604,6 +635,9 @@ class VentanaLuz:
         conectados = {mando.ruta for mando in self.mandos}
         nuevos = [mando for mando in mandos if mando.ruta not in conectados or mando.ruta == perdida]
         actuales = {mando.ruta for mando in mandos}
+        self.luces_pendientes = {
+            ruta: ajuste for ruta, ajuste in self.luces_pendientes.items() if ruta in actuales
+        }
         self.rgb_enviado = {ruta: rgb for ruta, rgb in self.rgb_enviado.items() if ruta in actuales and ruta != perdida}
 
         if mandos != self.mandos:
@@ -632,7 +666,7 @@ class VentanaLuz:
         envios = []
         for mando in mandos:
             perfil = self.luces.get(mando.ruta.casefold())
-            if perfil is not None:
+            if perfil is not None and mando.ruta not in self.luces_pendientes:
                 rgb = rgb_con_brillo(bytes.fromhex(perfil["color"][1:]), perfil["brillo"])
                 envios.append((mando, rgb, self.opciones_salida(mando, perfil["modo"])))
         if not envios:
@@ -653,7 +687,7 @@ class VentanaLuz:
             if len(enviados) == len(envios):
                 self.estado.set("Se envió al mando la iluminación guardada.")
             else:
-                self.estado.set("No se pudo restaurar toda la iluminación guardada. Prueba Aplicar al mando.")
+                self.estado.set("No se pudo restaurar toda la iluminación guardada. Prueba otro modo o color.")
 
         self.ejecutar(restaurar, completar, "Restaurando la iluminación guardada…")
 
@@ -665,40 +699,62 @@ class VentanaLuz:
             "canal_control": mando.es_bluetooth and modo == 1,
         }
 
-    def enviar(self):
+    def enviar(self, guardar=True):
         indice = self.selector.current()
         if indice < 0:
             return
         mando = self.mandos[indice]
         perfil = {"color": self.color, "brillo": round(self.brillo.get()), "modo": self.modo.current()}
-        rgb = self.rgb_actual()
+        self.luces_pendientes[mando.ruta] = (mando, perfil, guardar)
+        self.programar_luz()
+
+    def programar_luz(self):
+        if self.luces_pendientes and self.siguiente_envio_luz is None and not self.cerrando:
+            # Conserva el último ajuste durante el arrastre sin llenar la cola HID.
+            self.siguiente_envio_luz = self.ventana.after(60, self.enviar_luz_pendiente)
+
+    def enviar_luz_pendiente(self):
+        self.siguiente_envio_luz = None
+        if not self.luces_pendientes or self.siguiente_operacion is not None:
+            return
+        ruta = next(iter(self.luces_pendientes))
+        mando, perfil, guardar = self.luces_pendientes.pop(ruta)
+        rgb = rgb_con_brillo(bytes.fromhex(perfil["color"][1:]), perfil["brillo"])
         opciones = self.opciones_salida(mando, perfil["modo"])
-        cambio = "de apagado" if not any(rgb) else "de color y brillo"
-        resultado = f"Windows envió el comando {cambio}. Comprueba la luz del mando."
-        if mando.es_bluetooth:
-            resultado += " Si no cambia, prueba otro modo Bluetooth o conecta por USB."
+
         def completar(_):
-            self.rgb_enviado[mando.ruta] = rgb
-            ruta = mando.ruta.casefold()
-            self.luces[ruta] = perfil
-            datos = leer_configuracion(self.archivo_luces)
-            datos[ruta] = perfil
-            try:
-                guardar_configuracion(self.archivo_luces, datos)
-            except OSError:
-                self.estado.set("Se envió el ajuste, pero no se pudo guardar en la PC.")
-            else:
-                self.estado.set(f"{resultado} Ajuste guardado.")
+            self.rgb_enviado[ruta] = rgb
+            if guardar:
+                clave = ruta.casefold()
+                self.luces[clave] = perfil
+                self.guardados_pendientes[clave] = perfil
+                if self.siguiente_guardado is not None:
+                    self.ventana.after_cancel(self.siguiente_guardado)
+                self.siguiente_guardado = self.ventana.after(350, self.guardar_luces)
+                self.estado.set("Comando de iluminación enviado al mando.")
 
         self.ejecutar(
             lambda: self.hid.cambiar_led(mando, rgb, **opciones),
             completar,
-            "Enviando al mando…",
+            mensaje=None,
         )
+
+    def guardar_luces(self):
+        self.siguiente_guardado = None
+        if not self.guardados_pendientes:
+            return
+        datos = leer_configuracion(self.archivo_luces)
+        datos.update(self.guardados_pendientes)
+        try:
+            guardar_configuracion(self.archivo_luces, datos)
+        except OSError:
+            self.estado.set("Se envió el ajuste, pero no se pudo guardar en la PC.")
+        else:
+            self.guardados_pendientes.clear()
 
     def vibrar(self, derecho, izquierdo):
         indice = self.selector.current()
-        if indice < 0:
+        if indice < 0 or self.siguiente_operacion is not None:
             return
         mando = self.mandos[indice]
         fuerza = round(self.fuerza.get() * 255 / 100)
@@ -731,12 +787,22 @@ class VentanaLuz:
         if self.siguiente_busqueda is not None:
             self.ventana.after_cancel(self.siguiente_busqueda)
             self.siguiente_busqueda = None
+        if self.siguiente_envio_luz is not None:
+            self.ventana.after_cancel(self.siguiente_envio_luz)
+            self.siguiente_envio_luz = None
         if self.detener_vibracion is not None:
             self.parar_vibracion()
-        else:
-            if self.siguiente_operacion is not None:
-                self.ventana.after_cancel(self.siguiente_operacion)
-            self.ventana.destroy()
+        if self.siguiente_operacion is None:
+            self.finalizar_cierre()
+
+    def finalizar_cierre(self):
+        if self.luces_pendientes:
+            self.enviar_luz_pendiente()
+            return
+        if self.siguiente_guardado is not None:
+            self.ventana.after_cancel(self.siguiente_guardado)
+        self.guardar_luces()
+        self.ventana.destroy()
 
     def detener_monitoreo(self):
         if self.detener_lectura is not None:
@@ -890,8 +956,10 @@ class VentanaLuz:
         indice = self.selector.current()
         bluetooth = disponible and indice >= 0 and self.mandos[indice].es_bluetooth
         self.modo.configure(state="readonly" if bluetooth else "disabled")
-        for boton in (self.aplicar, self.apagar, self.renombrar, *self.pruebas):
+        for boton in (self.elegir, self.apagar, self.renombrar):
             boton.state(["!disabled" if disponible else "disabled"])
+        for boton in self.pruebas:
+            boton.state(["!disabled" if disponible and self.siguiente_operacion is None else "disabled"])
         for preset in self.presets:
             preset.disponible(disponible)
         for slider in (self.slider_fuerza, self.slider_duracion):
@@ -920,19 +988,24 @@ class VentanaLuz:
                 self.siguiente_operacion = self.ventana.after(40, revisar)
                 return
             self.detener_vibracion = None
-            if self.cerrando:
-                self.ventana.destroy()
-                return
             if error is None:
                 self.error_hid = False
                 al_terminar(resultado)
             else:
                 self.error_hid = True
                 self.estado.set(f"{error} Si el mando se desconectó, pulsa Actualizar.")
-            self.habilitar_controles(ocupado=False)
+            if self.cerrando:
+                self.finalizar_cierre()
+            else:
+                self.habilitar_controles(ocupado=False)
+                self.programar_luz()
 
-        self.estado.set(mensaje)
-        self.habilitar_controles(ocupado=True)
+        if mensaje is not None:
+            self.estado.set(mensaje)
+            self.habilitar_controles(ocupado=True)
+        else:
+            for boton in self.pruebas:
+                boton.state(["disabled"])
         Thread(target=trabajar, daemon=True).start()
         self.siguiente_operacion = self.ventana.after(40, revisar)
 
