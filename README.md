@@ -16,3 +16,7 @@ Aplicación de Windows para ajustar la iluminación y probar mandos DualShock 4 
 - **Movimiento:** giroscopio, acelerómetro y horizonte artificial con tara.
 
 La cabecera muestra la batería cuando el mando la reporta. Los alias y el tema se guardan localmente. La compatibilidad depende del mando y del tipo de conexión.
+
+## Restaurar la luz sin abrir la aplicación
+
+Guarda un color y brillo en DualShock Lab. Luego abre `Restauracion automatica.cmd` y elige **A**. Windows iniciará un proceso sin ventana cuando entres en tu sesión. Al detectar un mando con un ajuste guardado, se lo enviará una vez, aunque DualShock Lab esté cerrado. Abre el mismo lanzador y elige **D** para detenerlo y quitarlo del inicio.

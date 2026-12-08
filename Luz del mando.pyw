@@ -1,7 +1,5 @@
 import json
 import math
-import os
-import re
 import tkinter as tk
 from collections import deque
 from contextlib import suppress
@@ -13,19 +11,12 @@ from threading import Event, Thread
 from tkinter import messagebox, ttk
 
 from dualshock import BOTONES, CRUCETA, HIDWindows, rgb_con_brillo
+from perfiles_luz import ARCHIVO_LUCES, DIRECTORIO, leer_configuracion, leer_luces, opciones_salida
 from ui_widgets import (
     AMBAR, THEMES, AliasDialog, BarraValor, Bateria, ColorDialog, CustomDropdown, Horizonte,
     Insignias, Lienzo, MandoPreview, MarcoTema, PresetColor, Radar, SliderAcento,
     Touchpad, mezclar, tarjeta, tema, texto_sobre,
 )
-
-
-def leer_configuracion(ruta):
-    try:
-        datos = json.loads(ruta.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {}
-    return datos if isinstance(datos, dict) else {}
 
 
 def guardar_configuracion(ruta, datos):
@@ -71,22 +62,14 @@ class VentanaLuz:
         self.error_hid = False
         self.ultima_lectura = None
         self.error_lectura = None
-        base = Path(os.environ.get("LOCALAPPDATA") or Path.home())
-        self.archivo_alias = base / "Luz del mando PS4" / "mandos.json"
+        self.archivo_alias = DIRECTORIO / "mandos.json"
         self.archivo_config = self.archivo_alias.with_name("config.json")
-        self.archivo_luces = self.archivo_alias.with_name("luces.json")
+        self.archivo_luces = ARCHIVO_LUCES
         preferido = leer_configuracion(self.archivo_config).get("tema")
         self.tema_actual = "light" if preferido == "light" else "dark"
         self.paleta = THEMES[self.tema_actual]
         self.alias = self.leer_alias()
-        self.luces = {
-            ruta: perfil for ruta, perfil in leer_configuracion(self.archivo_luces).items()
-            if isinstance(perfil, dict)
-            and isinstance(perfil.get("color"), str)
-            and re.fullmatch(r"#[0-9a-fA-F]{6}", perfil["color"])
-            and type(perfil.get("brillo")) is int and 0 <= perfil["brillo"] <= 100
-            and type(perfil.get("modo")) is int and 0 <= perfil["modo"] < len(self.MODOS_BLUETOOTH)
-        }
+        self.luces = leer_luces(self.archivo_luces)
         self.color = "#ffaa00"
         self.brillo = tk.DoubleVar(ventana, value=12)
         self.porcentaje = tk.StringVar(ventana)
@@ -694,10 +677,7 @@ class VentanaLuz:
     def opciones_salida(self, mando, modo=None):
         if modo is None:
             modo = self.modo.current()
-        return {
-            "compatible": mando.es_bluetooth and modo != 2,
-            "canal_control": mando.es_bluetooth and modo == 1,
-        }
+        return opciones_salida(mando, modo)
 
     def enviar(self, guardar=True):
         indice = self.selector.current()
